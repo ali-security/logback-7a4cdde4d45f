@@ -232,11 +232,11 @@ public class SiftingAppenderTest {
     }
 
     /**
-     * An MDC value with an inner path separator keeps mapping to a nested
-     * directory below the directory configured in the sift element.
+     * An MDC value with an inner path separator is rejected, so the nested
+     * FileAppender uses the default value instead of a nested directory.
      */
     @Test
-    public void inBoundsNestedDirectoryMdcValueIsKept() throws JoranException, IOException {
+    public void nestedDirectoryMdcValueYieldsDefaultValue() throws JoranException, IOException {
         loggerContext.putProperty("DIR_PREFIX", randomOutputDir);
         configure(SIFT_FOLDER_PREFIX + "fileAppender.xml");
         SiftingAppender sa = (SiftingAppender) root.getAppender("SIFT");
@@ -245,11 +245,104 @@ public class SiftingAppenderTest {
         logNewEventViaSiftingAppender(sa, System.currentTimeMillis());
 
         FileAppender<ILoggingEvent> fileAppender = singleFileAppender(sa);
-        assertNotNull(sa.getAppenderTracker().find("tenantA/user1"));
+        assertNull(sa.getAppenderTracker().find("tenantA/user1"));
+        assertNotNull(sa.getAppenderTracker().find("collisionDefault"));
         File logFile = new File(fileAppender.getFile()).getCanonicalFile();
-        assertEquals(new File(randomOutputDir, "log-tenantA").getCanonicalFile(), logFile.getParentFile());
-        assertEquals("user1.txt", logFile.getName());
+        assertEquals(new File(randomOutputDir).getCanonicalFile(), logFile.getParentFile());
+        assertEquals("log-collisionDefault.txt", logFile.getName());
         assertTrue(logFile.exists());
+        assertFalse(new File(randomOutputDir, "log-tenantA").exists());
+    }
+
+    /**
+     * Variable references such as <code>${file.separator}</code> combined with
+     * '..' in an MDC value must not allow a nested FileAppender to write outside
+     * the directory configured in the sift element.
+     */
+    @Test
+    public void pathTraversalViaVariableSubstitutionInMdcValueIsPrevented() throws JoranException, IOException {
+        loggerContext.putProperty("DIR_PREFIX", randomOutputDir);
+        assertTrue(new File(randomOutputDir + "log-x").mkdirs());
+        configure(SIFT_FOLDER_PREFIX + "fileAppender.xml");
+        SiftingAppender sa = (SiftingAppender) root.getAppender("SIFT");
+
+        String escapedName = "escaped-" + diff + ".txt";
+        logbackMDCAdapter.put("collision", "x${file.separator}..${file.separator}..${file.separator}escaped-" + diff);
+        logNewEventViaSiftingAppender(sa, System.currentTimeMillis());
+
+        FileAppender<ILoggingEvent> fileAppender = singleFileAppender(sa);
+        File logFile = new File(fileAppender.getFile()).getCanonicalFile();
+        assertEquals(new File(randomOutputDir).getCanonicalFile(), logFile.getParentFile());
+        assertEquals("log-collisionDefault.txt", logFile.getName());
+        assertFalse(new File(CoreTestConstants.OUTPUT_DIR_PREFIX + escapedName).exists());
+    }
+
+    /**
+     * Date conversions such as <code>%d{/.}</code> in an MDC value must not allow
+     * a nested RollingFileAppender to write outside the directory configured in
+     * its file name pattern.
+     */
+    @Test
+    public void pathTraversalViaFileNamePatternInMdcValueIsPrevented() throws JoranException, IOException {
+        loggerContext.putProperty("DIR_PREFIX", randomOutputDir);
+        assertTrue(new File(randomOutputDir + "roll-x").mkdirs());
+        configure(SIFT_FOLDER_PREFIX + "rollingFileAppender.xml");
+        SiftingAppender sa = (SiftingAppender) root.getAppender("SIFT");
+
+        String escapedPrefix = "escaped-" + diff;
+        logbackMDCAdapter.put("collision", "x%d{/.,aux}.%d{/.,aux}.%d{/,aux}" + escapedPrefix);
+        logNewEventViaSiftingAppender(sa, System.currentTimeMillis());
+
+        FileAppender<ILoggingEvent> fileAppender = singleFileAppender(sa);
+        File logFile = new File(fileAppender.getFile()).getCanonicalFile();
+        assertEquals(new File(randomOutputDir).getCanonicalFile(), logFile.getParentFile());
+        assertTrue(logFile.getName().startsWith("roll-collisionDefault-"), logFile.getName());
+        String[] escaped = new File(CoreTestConstants.OUTPUT_DIR_PREFIX).list((dir, name) -> name.startsWith(escapedPrefix));
+        assertEquals(0, escaped == null ? 0 : escaped.length);
+    }
+
+    /**
+     * The nested configuration parses the MDC value again, where a ":-" outside a
+     * variable reference or an unmatched '}' ends it, so neither may cut the value
+     * down to a parent reference such as "..".
+     */
+    @Test
+    public void pathTraversalViaDefaultValueSeparatorInMdcValueIsPrevented() throws JoranException, IOException {
+        assertNestedValueStaysInBounds("nestedDirectoryFileAppender.xml", "..:-x", "collisionDefault");
+    }
+
+    @Test
+    public void pathTraversalViaUnmatchedCurlyBraceInMdcValueIsPrevented() throws JoranException, IOException {
+        assertNestedValueStaysInBounds("nestedDirectoryFileAppender.xml", "..}x", "collisionDefault");
+    }
+
+    /**
+     * A ":-" must not cut an MDC value down to a single dot which a literal dot of
+     * the file name template, as in <code>.${collision}</code>, turns into a parent
+     * reference.
+     */
+    @Test
+    public void pathTraversalViaDotLeftByDefaultValueSeparatorInMdcValueIsPrevented()
+            throws JoranException, IOException {
+        assertNestedValueStaysInBounds("dotPrefixedDirectoryFileAppender.xml", ".:-x", ".collisionDefault");
+    }
+
+    private void assertNestedValueStaysInBounds(String configFile, String mdcValue, String expectedDirName)
+            throws JoranException, IOException {
+        String dirPrefix = randomOutputDir + "inner";
+        loggerContext.putProperty("DIR_PREFIX", dirPrefix);
+        assertTrue(new File(dirPrefix).mkdirs());
+        configure(SIFT_FOLDER_PREFIX + configFile);
+        SiftingAppender sa = (SiftingAppender) root.getAppender("SIFT");
+
+        logbackMDCAdapter.put("collision", mdcValue);
+        logNewEventViaSiftingAppender(sa, System.currentTimeMillis());
+
+        FileAppender<ILoggingEvent> fileAppender = singleFileAppender(sa);
+        File logFile = new File(fileAppender.getFile()).getCanonicalFile();
+        assertEquals(new File(dirPrefix, expectedDirName).getCanonicalFile(), logFile.getParentFile());
+        assertEquals("x.txt", logFile.getName());
+        assertFalse(new File(randomOutputDir + "x.txt").exists());
     }
 
     /**

@@ -14,7 +14,9 @@
 package ch.qos.logback.classic.sift;
 
 import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.CoreConstants;
 import ch.qos.logback.core.sift.AbstractDiscriminator;
+import ch.qos.logback.core.spi.ScanException;
 import ch.qos.logback.core.util.OptionHelper;
 
 import java.util.Map;
@@ -31,10 +33,25 @@ import java.util.Map;
  * them, e.g. {@code ../x} or {@code /x}, are rejected and the DefaultValue is
  * returned instead.
  * </p>
+ * <p>
+ * MDC values containing any of the characters {@code /}, {@code \}, {@code $},
+ * <code>{</code>, <code>}</code>, <code>[</code>, <code>]</code>, <code>(</code>,
+ * <code>)</code> , <code>|</code>, <code>?</code>, <code>*</code>, <code>+</code>,
+ * <code>%</code>, <code>,</code>, <code>@</code> or the sequence {@code ..} are rejected,
+ * in which case the default value is returned. This prevents path separators, relative path components,
+ * variable substitutions such as <code>${file.separator}</code>, regex
+ * special characters as well as the anchor character '%' or the ',' and '@' characters from
+ * leaking into file names or email addresses.
+ * </p>
+ *
+ * <p>Moreover, the maximum length of an MDC value is limited to 64 characters.</p>
  *
  * @author Ceki G&uuml;lc&uuml;
  */
 public class MDCBasedDiscriminator extends AbstractDiscriminator<ILoggingEvent> {
+
+    static final String FORBIDDEN_CHARACTERS = "/\\${}[]()|?*+%@,";
+    private static final int MAX_MDC_VALUE = 64;
 
     private static final char FORWARD_SLASH = '/';
     private static final char BACKWARD_SLASH = '\\';
@@ -53,6 +70,15 @@ public class MDCBasedDiscriminator extends AbstractDiscriminator<ILoggingEvent> 
      * value could point outside the directory of a file name built from it, see
      * {@link #isSafeDiscriminatingValue(String)}.
      * </p>
+     * <p>
+     * If the MDC value is empty or blank, longer than 64 characters, or contains
+     * any of the characters {@code /}, {@code \}, {@code $}, <code>{</code>,
+     * <code>}</code>, <code>[</code>, <code>]</code>, <code>(</code>,
+     * <code>)</code>, <code>|</code>, <code>?</code>, <code>*</code>,
+     * <code>+</code>, <code>%</code>, <code>,</code>, <code>@</code> or the
+     * sequence {@code ..}, then the value assigned to the DefaultValue property is
+     * returned.
+     * </p>
      */
     public String getDiscriminatingValue(ILoggingEvent event) {
         // http://jira.qos.ch/browse/LBCLASSIC-213
@@ -64,7 +90,74 @@ public class MDCBasedDiscriminator extends AbstractDiscriminator<ILoggingEvent> 
         if (mdcValue == null || !isSafeDiscriminatingValue(mdcValue)) {
             return defaultValue;
         } else {
-            return mdcValue;
+            String sanitized = sanitizePathCharacters(mdcValue);
+            return sanitized == null ? defaultValue : sanitized;
+        }
+    }
+
+    /**
+     * Returns the value unchanged if it is safe as a file-name segment, and
+     * {@code null} otherwise.
+     * <p>
+     * A value is rejected if it is empty or blank, if it is longer than 64
+     * characters, or if it contains any of the characters in
+     * {@link #FORBIDDEN_CHARACTERS}, at any position, or the sequence {@code ..}.
+     * </p>
+     * <p>
+     * The nested configuration of a SiftingAppender parses the value again, where
+     * a {@code :-} ends it, so that {@code :-x} turns into an empty value and
+     * {@code .:-x} into {@code .}. A value containing {@code :-} is therefore also
+     * rejected if what is left of it is.
+     * </p>
+     */
+    String sanitizePathCharacters(String value) {
+        if (value == null) {
+            return null;
+        }
+        final int len = value.length();
+        if (len > MAX_MDC_VALUE) {
+            return null;
+        }
+        if (isBlank(value)) {
+            return null;
+        }
+
+        char previous = 0;
+        for (int i = 0; i < len; i++) {
+            char c = value.charAt(i);
+            if (isForbiddenCharacter(c) || (c == DOT && previous == DOT)) {
+                return null;
+            }
+            previous = c;
+        }
+
+        if (value.contains(CoreConstants.DEFAULT_VALUE_SEPARATOR)) {
+            String parsed = parsedByNestedConfiguration(value);
+            if (parsed == null || isBlank(parsed) || !isSafeDiscriminatingValue(parsed)) {
+                return null;
+            }
+        }
+        return value;
+    }
+
+    private static boolean isForbiddenCharacter(char c) {
+        return FORBIDDEN_CHARACTERS.indexOf(c) != -1;
+    }
+
+    private static boolean isBlank(String value) {
+        return value.trim().isEmpty();
+    }
+
+    /**
+     * Returns what the nested configuration leaves of the value, or {@code null}
+     * if it cannot be parsed. Only called once values containing {@code $},
+     * <code>{</code> or <code>}</code> are rejected, so no variable is looked up.
+     */
+    private static String parsedByNestedConfiguration(String value) {
+        try {
+            return OptionHelper.substVars(value, null, null);
+        } catch (ScanException | IllegalArgumentException e) {
+            return null;
         }
     }
 
